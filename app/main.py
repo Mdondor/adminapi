@@ -62,5 +62,7 @@ def demarrer(id: str, role: str = Depends(exiger_admin)): # Token admin exigé
 
 @app.delete("/containers/{id}", status_code=204)          # Route DELETE /containers/{id} ; code 204 en cas de succès
 def supprimer(id: str, role: str = Depends(exiger_admin)):  # Token admin exigé
-    docker_client.supprimer(id)                           # Suppression, ou 404 si le conteneur n'est pas géré
+    conteneur = docker_client.lire(id)                    # Lecture du conteneur : son nom sert à retrouver la fiche ; 404 s'il n'est pas géré
+    docker_client.supprimer(conteneur["id"])              # Suppression dans Docker, même s'il tourne
+    netbox_client.supprimer_vm(conteneur["name"])         # Suppression de la fiche NetBox ; en cas d'échec, 502 signalé
     return Response(status_code=204)                      # Réponse 204, sans aucun corps
