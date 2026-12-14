@@ -1,9 +1,9 @@
 """adminapi : API d'administration des conteneurs."""    # Description du module
 
 from typing import Literal                                # Literal : n'accepter qu'une liste fermée de valeurs
-from fastapi import Depends, FastAPI, Response            # Depends : dépendance avant la route ; Response : réponse 204 sans corps
+from fastapi import Depends, FastAPI, HTTPException, Response  # Depends : dépendance ; HTTPException : erreur ; Response : 204
 from pydantic import BaseModel, Field                     # BaseModel : décrire un corps JSON ; Field : ajouter des contraintes
-from app import docker_client                             # Module qui regroupe tous les appels à Docker
+from app import docker_client, netbox_client              # Modules d'appels à Docker et à NetBox
 from app.securite import exiger_admin, exiger_lecture     # Dépendances d'authentification : lecture ou admin
 
 app = FastAPI(title="adminapi")                           # Création de l'application ; le titre s'affiche dans /docs
@@ -36,8 +36,14 @@ def detail(id: str, role: str = Depends(exiger_lecture)): # Token lecteur ou adm
 
 @app.post("/containers", status_code=201)                 # Route POST /containers ; code 201 en cas de succès
 def creer(demande: ConteneurACreer,                       # Corps validé par le modèle ; sinon 422
-          role: str = Depends(exiger_admin)):             # Token admin exigé ; 401 sans token, 403 avec le token lecteur
-    return docker_client.creer(demande.name, demande.image)  # Conteneur créé et démarré, au format du contrat
+          role: str = Depends(exiger_admin)):             # Token admin exigé
+    conteneur = docker_client.creer(demande.name, demande.image)  # 1. Création et démarrage dans Docker
+    try:                                                  # 2. Déclaration dans NetBox, protégée
+        netbox_client.creer_vm(conteneur["name"])         # Fiche du même nom, au statut active
+    except HTTPException:                                 # NetBox a échoué : il n'y a pas de transaction entre les deux API
+        docker_client.supprimer(conteneur["id"])          # Choix de COMPENSER : on défait la création dans Docker
+        raise                                             # Puis on renvoie l'erreur 502 au client
+    return conteneur                                      # Conteneur créé et inventorié, au format du contrat
 
 
 @app.post("/containers/{id}/stop")                        # Route POST /containers/{id}/stop
