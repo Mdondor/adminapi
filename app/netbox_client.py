@@ -43,18 +43,22 @@ def trouver_vm(nom):                                      # Identifiant de la ma
     return resultats[0]["id"] if resultats else None      # Identifiant de la machine, ou None si elle n'existe pas
 
 
-def creer_vm(nom):                                        # Déclare un conteneur dans NetBox, au statut active
-    id_vm = trouver_vm(nom)                               # Cherche d'abord une fiche existante du même nom
-    if id_vm is not None:                                 # Une fiche existe déjà (reste d'un essai précédent)
-        changer_statut(nom, "active")                     # On la remet simplement en active : pas de doublon
-        return                                            # Rien d'autre à faire
-    appeler("POST", f"{N}/virtual-machines/",             # Création de la machine virtuelle
-            json={"name": nom, "cluster": id_cluster(), "status": "active"})  # Même nom que le conteneur, statut active
-
-
-def changer_statut(nom, statut):                          # Change le statut de la fiche d'un conteneur
+def changer_statut(nom, statut):                          # Met la fiche d'un conteneur au statut voulu, en la créant si besoin
     id_vm = trouver_vm(nom)                               # Identifiant de la fiche, ou None
-    if id_vm is None:                                     # Aucune fiche pour ce conteneur
-        raise HTTPException(status_code=502, detail=f"Fiche NetBox de {nom} introuvable")  # Inventaire incohérent
+    if id_vm is None:                                     # Pas de fiche (conteneur antérieur au TP6, ou fiche perdue)
+        appeler("POST", f"{N}/virtual-machines/",         # Création de la fiche : on réconcilie l'inventaire
+                json={"name": nom, "cluster": id_cluster(), "status": statut})  # Même nom que le conteneur
+        return                                            # Fiche créée directement au bon statut
     appeler("PATCH", f"{N}/virtual-machines/{id_vm}/",    # PATCH : seul le champ envoyé est modifié
             json={"status": statut})                      # Nouveau statut : active ou offline
+
+
+def creer_vm(nom):                                        # Déclare un conteneur dans NetBox, au statut active
+    changer_statut(nom, "active")                         # Crée la fiche, ou réactive une fiche restée d'un essai précédent
+
+
+def supprimer_vm(nom):                                    # Supprime la fiche d'un conteneur
+    id_vm = trouver_vm(nom)                               # Identifiant de la fiche, ou None
+    if id_vm is None:                                     # Aucune fiche : rien à supprimer
+        return                                            # Idempotent : supprimer deux fois ne produit pas d'erreur
+    appeler("DELETE", f"{N}/virtual-machines/{id_vm}/")   # Suppression de la fiche (NetBox répond 204)

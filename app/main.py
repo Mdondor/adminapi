@@ -48,12 +48,16 @@ def creer(demande: ConteneurACreer,                       # Corps validé par le
 
 @app.post("/containers/{id}/stop")                        # Route POST /containers/{id}/stop
 def arreter(id: str, role: str = Depends(exiger_admin)):  # Token admin exigé
-    return docker_client.arreter(id)                      # Conteneur arrêté, 409 s'il l'était déjà, 404 s'il n'est pas géré
+    conteneur = docker_client.arreter(id)                 # Arrêt dans Docker ; 409 s'il l'était déjà, 404 s'il n'est pas géré
+    netbox_client.changer_statut(conteneur["name"], "offline")  # Fiche NetBox en offline ; en cas d'échec, 502 signalé
+    return conteneur                                      # Conteneur arrêté, au format du contrat
 
 
 @app.post("/containers/{id}/start")                       # Route POST /containers/{id}/start
 def demarrer(id: str, role: str = Depends(exiger_admin)): # Token admin exigé
-    return docker_client.demarrer(id)                     # Conteneur démarré, 409 s'il l'était déjà, 404 s'il n'est pas géré
+    conteneur = docker_client.demarrer(id)                # Démarrage dans Docker ; 409 s'il l'était déjà, 404 s'il n'est pas géré
+    netbox_client.changer_statut(conteneur["name"], "active")   # Fiche NetBox en active ; en cas d'échec, 502 signalé
+    return conteneur                                      # Conteneur démarré, au format du contrat
 
 
 @app.delete("/containers/{id}", status_code=204)          # Route DELETE /containers/{id} ; code 204 en cas de succès
