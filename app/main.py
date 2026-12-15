@@ -3,33 +3,59 @@
 from typing import Literal                                # Literal : n'accepter qu'une liste fermée de valeurs
 from fastapi import Depends, FastAPI, HTTPException, Response  # Depends : dépendance ; HTTPException : erreur ; Response : 204
 from fastapi.responses import PlainTextResponse           # Réponse en text/plain, pour /metrics
-from pydantic import BaseModel, Field                     # BaseModel : décrire un corps JSON ; Field : ajouter des contraintes
+from pydantic import BaseModel, Field                     # BaseModel : décrire un JSON ; Field : ajouter des contraintes
 from app import docker_client, netbox_client              # Modules d'appels à Docker et à NetBox
 from app.securite import exiger_admin, exiger_lecture, exiger_secret_webhook  # Dépendances : lecture, admin, secret du webhook
 
-app = FastAPI(title="adminapi")                           # Création de l'application ; le titre s'affiche dans /docs
+app = FastAPI(title="adminapi",                           # Titre affiché dans /docs
+              description="API d'administration des conteneurs Docker étiquetés adminapi.managed=true, "
+                          "inventoriés dans NetBox.")    # Description affichée en tête de /docs
 
 
-# --- Corps attendu par POST /containers
+# --- Codes d'erreur documentés dans /docs (paramètre responses=)
+ERREUR_401 = {401: {"description": "Token absent ou inconnu"}}
+ERREUR_403 = {403: {"description": "Token valide mais rôle insuffisant (admin requis)"}}
+ERREUR_404 = {404: {"description": "Conteneur inconnu ou non géré par l'API"}}
+ERREUR_409 = {409: {"description": "Conflit avec l'état actuel (nom pris, déjà arrêté ou déjà démarré)"}}
+ERREUR_502 = {502: {"description": "Docker ou NetBox injoignable ou en erreur"}}
+
+
+# --- Formes des données
 Image = Literal["nginx:alpine", "redis:alpine", "httpd:alpine"]  # Liste blanche : seules ces trois images sont acceptées
 
 
-class ConteneurACreer(BaseModel):                         # Forme du JSON attendu à la création
+class ConteneurACreer(BaseModel):                         # Corps attendu par POST /containers
     name: str = Field(pattern=r"^[a-z][a-z0-9-]{1,30}$",  # Une minuscule, puis 1 à 30 minuscules, chiffres ou tirets
                       examples=["web2"])                  # Exemple affiché dans /docs
     image: Image                                          # Doit être l'une des trois images autorisées
 
 
-@app.get("/health")                                       # Route GET /health, ouverte à tous
-def health():                                             # Aucune dépendance : pas de token demandé
-    return {"status": "ok"}                               # Réponse 200, sans appeler Docker
+class Conteneur(BaseModel):                               # Représentation d'un conteneur renvoyée par l'API
+    id: str                                               # Identifiant Docker complet
+    name: str                                             # Nom, sans le "/" de Docker
+    image: str                                            # Image du conteneur
+    state: str                                            # État : running, exited, created...
+
+
+class Alerte(BaseModel):                                  # Corps attendu par POST /webhooks/alerts
+    alert: Literal["container_down"]                      # Liste blanche des types d'alerte connus ; sinon 422
+    container: str = Field(pattern=r"^[a-z][a-z0-9-]{1,30}$")  # Même motif que les noms de conteneurs ; sinon 422
 
 
 # --- Counter des remédiations, en mémoire : repart de zéro au redémarrage de l'API, comme tout counter
 remediations = 0
 
 
-@app.get("/metrics", response_class=PlainTextResponse)   # Route ouverte, lue par Prometheus ; réponse en text/plain
+# --- Supervision
+@app.get("/health", tags=["supervision"],                 # Route ouverte à tous
+         summary="Vérifie que l'API répond")              # Titre de l'opération dans /docs
+def health():                                             # Aucune dépendance : pas de token demandé
+    return {"status": "ok"}                               # Réponse 200, sans appeler Docker
+
+
+@app.get("/metrics", tags=["supervision"],                # Route ouverte, lue par Prometheus
+         summary="Métriques au format Prometheus",        # Titre de l'opération dans /docs
+         response_class=PlainTextResponse)                # Réponse en text/plain, pas en JSON
 def metriques():                                          # Aucune dépendance : pas de token demandé
     etats = {"running": 0, "exited": 0}                   # Les deux états toujours présents, même à 0
     for conteneur in docker_client.lister():              # Gauge calculée à chaque relevé, à partir de l'état réel
@@ -45,17 +71,28 @@ def metriques():                                          # Aucune dépendance :
     return "\n".join(lignes) + "\n"                       # Texte final, terminé par un saut de ligne
 
 
-@app.get("/containers")                                   # Route GET /containers
+# --- Lecture
+@app.get("/containers", tags=["conteneurs"],
+         summary="Liste les conteneurs gérés",
+         response_model=list[Conteneur],                  # Forme de la réponse, affichée dans /docs
+         responses=ERREUR_401 | ERREUR_502)               # Codes d'erreur possibles
 def lister(role: str = Depends(exiger_lecture)):          # Token lecteur ou admin exigé ; sinon 401
     return docker_client.lister()                         # Liste des conteneurs gérés, au format du contrat
 
 
-@app.get("/containers/{id}")                              # Route GET /containers/{id}
+@app.get("/containers/{id}", tags=["conteneurs"],
+         summary="Détail d'un conteneur géré",
+         response_model=Conteneur,
+         responses=ERREUR_401 | ERREUR_404 | ERREUR_502)
 def detail(id: str, role: str = Depends(exiger_lecture)): # Token lecteur ou admin exigé ; sinon 401
     return docker_client.lire(id)                         # Conteneur géré, ou 404 s'il est inconnu ou non géré
 
 
-@app.post("/containers", status_code=201)                 # Route POST /containers ; code 201 en cas de succès
+# --- Écriture
+@app.post("/containers", status_code=201, tags=["conteneurs"],
+          summary="Crée et démarre un conteneur",
+          response_model=Conteneur,
+          responses=ERREUR_401 | ERREUR_403 | ERREUR_409 | ERREUR_502)
 def creer(demande: ConteneurACreer,                       # Corps validé par le modèle ; sinon 422
           role: str = Depends(exiger_admin)):             # Token admin exigé
     conteneur = docker_client.creer(demande.name, demande.image)  # 1. Création et démarrage dans Docker
@@ -67,21 +104,29 @@ def creer(demande: ConteneurACreer,                       # Corps validé par le
     return conteneur                                      # Conteneur créé et inventorié, au format du contrat
 
 
-@app.post("/containers/{id}/stop")                        # Route POST /containers/{id}/stop
+@app.post("/containers/{id}/stop", tags=["conteneurs"],
+          summary="Arrête un conteneur géré",
+          response_model=Conteneur,
+          responses=ERREUR_401 | ERREUR_403 | ERREUR_404 | ERREUR_409 | ERREUR_502)
 def arreter(id: str, role: str = Depends(exiger_admin)):  # Token admin exigé
     conteneur = docker_client.arreter(id)                 # Arrêt dans Docker ; 409 s'il l'était déjà, 404 s'il n'est pas géré
     netbox_client.changer_statut(conteneur["name"], "offline")  # Fiche NetBox en offline ; en cas d'échec, 502 signalé
     return conteneur                                      # Conteneur arrêté, au format du contrat
 
 
-@app.post("/containers/{id}/start")                       # Route POST /containers/{id}/start
+@app.post("/containers/{id}/start", tags=["conteneurs"],
+          summary="Démarre un conteneur géré",
+          response_model=Conteneur,
+          responses=ERREUR_401 | ERREUR_403 | ERREUR_404 | ERREUR_409 | ERREUR_502)
 def demarrer(id: str, role: str = Depends(exiger_admin)): # Token admin exigé
     conteneur = docker_client.demarrer(id)                # Démarrage dans Docker ; 409 s'il l'était déjà, 404 s'il n'est pas géré
     netbox_client.changer_statut(conteneur["name"], "active")   # Fiche NetBox en active ; en cas d'échec, 502 signalé
     return conteneur                                      # Conteneur démarré, au format du contrat
 
 
-@app.delete("/containers/{id}", status_code=204)          # Route DELETE /containers/{id} ; code 204 en cas de succès
+@app.delete("/containers/{id}", status_code=204, tags=["conteneurs"],
+            summary="Supprime un conteneur géré, même s'il tourne",
+            responses=ERREUR_401 | ERREUR_403 | ERREUR_404 | ERREUR_502)
 def supprimer(id: str, role: str = Depends(exiger_admin)):  # Token admin exigé
     conteneur = docker_client.lire(id)                    # Lecture du conteneur : son nom sert à retrouver la fiche ; 404 s'il n'est pas géré
     docker_client.supprimer(conteneur["id"])              # Suppression dans Docker, même s'il tourne
@@ -89,19 +134,16 @@ def supprimer(id: str, role: str = Depends(exiger_admin)):  # Token admin exigé
     return Response(status_code=204)                      # Réponse 204, sans aucun corps
 
 
-# --- Corps attendu par POST /webhooks/alerts
-class Alerte(BaseModel):                                  # Forme de l'alerte envoyée par la supervision
-    alert: Literal["container_down"]                      # Liste blanche des types d'alerte connus ; sinon 422
-    container: str = Field(pattern=r"^[a-z][a-z0-9-]{1,30}$")  # Même motif que les noms de conteneurs ; sinon 422
-
-
-@app.post("/webhooks/alerts", status_code=202)            # Route du webhook ; 202 : alerte reçue et prise en charge
+# --- Webhook
+@app.post("/webhooks/alerts", status_code=202, tags=["webhooks"],
+          summary="Reçoit une alerte et redémarre le conteneur tombé",
+          responses={401: {"description": "Secret de webhook absent ou faux"}} | ERREUR_404 | ERREUR_502)
 def recevoir_alerte(alerte: Alerte,                       # Corps validé par le modèle
                     secret: None = Depends(exiger_secret_webhook)):  # Secret du webhook exigé ; sinon 401
     global remediations                                   # On modifie le counter défini au niveau du module
     conteneur = docker_client.lire(alerte.container)      # 404 si le conteneur est inconnu ou non géré : la règle du label s'applique
     if conteneur["state"] == "running":                   # Alerte en double, ou conteneur déjà reparti
-        return {"status": "ignoree", "container": conteneur["name"]}  # Idempotence : rien à faire
+        return {"status": "ignoree", "container": conteneur["name"]}  # Idempotence : rien à faire, le counter ne bouge pas
     try:                                                  # Redémarrage protégé
         docker_client.demarrer(conteneur["id"])           # Redémarre le conteneur arrêté
     except HTTPException as erreur:                       # Erreur pendant le redémarrage
