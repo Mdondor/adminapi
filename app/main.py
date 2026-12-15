@@ -2,6 +2,7 @@
 
 from typing import Literal                                # Literal : n'accepter qu'une liste fermée de valeurs
 from fastapi import Depends, FastAPI, HTTPException, Response  # Depends : dépendance ; HTTPException : erreur ; Response : 204
+from fastapi.responses import PlainTextResponse           # Réponse en text/plain, pour /metrics
 from pydantic import BaseModel, Field                     # BaseModel : décrire un corps JSON ; Field : ajouter des contraintes
 from app import docker_client, netbox_client              # Modules d'appels à Docker et à NetBox
 from app.securite import exiger_admin, exiger_lecture, exiger_secret_webhook  # Dépendances : lecture, admin, secret du webhook
@@ -22,6 +23,19 @@ class ConteneurACreer(BaseModel):                         # Forme du JSON attend
 @app.get("/health")                                       # Route GET /health, ouverte à tous
 def health():                                             # Aucune dépendance : pas de token demandé
     return {"status": "ok"}                               # Réponse 200, sans appeler Docker
+
+
+@app.get("/metrics", response_class=PlainTextResponse)   # Route ouverte, lue par Prometheus ; réponse en text/plain
+def metriques():                                          # Aucune dépendance : pas de token demandé
+    etats = {"running": 0, "exited": 0}                   # Les deux états toujours présents, même à 0
+    for conteneur in docker_client.lister():              # Gauge calculée à chaque relevé, à partir de l'état réel
+        etats[conteneur["state"]] = etats.get(conteneur["state"], 0) + 1  # Comptage par état
+    lignes = [                                            # Format d'exposition Prometheus, une métrique par ligne
+        "# HELP adminapi_containers Nombre de conteneurs gérés, par état.",
+        "# TYPE adminapi_containers gauge",
+        *[f'adminapi_containers{{state="{etat}"}} {n}' for etat, n in sorted(etats.items())],  # Accolades doublées dans la f-string
+    ]
+    return "\n".join(lignes) + "\n"                       # Texte final, terminé par un saut de ligne
 
 
 @app.get("/containers")                                   # Route GET /containers
