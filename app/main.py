@@ -46,6 +46,18 @@ class Alerte(BaseModel):                                  # Corps attendu par PO
 remediations = 0
 
 
+# --- Counter des requêtes servies, par méthode et code de statut (peu de valeurs : pas d'explosion de cardinalité)
+requetes = {}                                             # Clé (méthode, code) -> nombre de requêtes
+
+
+@app.middleware("http")                                   # Fonction exécutée autour de chaque requête reçue
+async def compter_requetes(request, call_next):          # request : la requête ; call_next : exécute la route
+    reponse = await call_next(request)                    # La route traite la requête et produit sa réponse
+    cle = (request.method, reponse.status_code)           # Méthode et code, jamais le chemin (il contient des identifiants)
+    requetes[cle] = requetes.get(cle, 0) + 1              # Incrément du compteur de cette combinaison
+    return reponse                                        # Réponse renvoyée telle quelle au client
+
+
 # --- Supervision
 @app.get("/health", tags=["supervision"],                 # Route ouverte à tous
          summary="Vérifie que l'API répond")              # Titre de l'opération dans /docs
@@ -67,6 +79,9 @@ def metriques():                                          # Aucune dépendance :
         "# HELP adminapi_remediations_total Redémarrages déclenchés par une alerte.",
         "# TYPE adminapi_remediations_total counter",
         f"adminapi_remediations_total {remediations}",
+        "# HELP adminapi_requests_total Requêtes HTTP servies, par méthode et code de statut.",
+        "# TYPE adminapi_requests_total counter",
+        *[f'adminapi_requests_total{{method="{m}",status="{s}"}} {n}' for (m, s), n in sorted(requetes.items())],
     ]
     return "\n".join(lignes) + "\n"                       # Texte final, terminé par un saut de ligne
 
