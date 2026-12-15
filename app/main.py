@@ -25,6 +25,10 @@ def health():                                             # Aucune dépendance :
     return {"status": "ok"}                               # Réponse 200, sans appeler Docker
 
 
+# --- Counter des remédiations, en mémoire : repart de zéro au redémarrage de l'API, comme tout counter
+remediations = 0
+
+
 @app.get("/metrics", response_class=PlainTextResponse)   # Route ouverte, lue par Prometheus ; réponse en text/plain
 def metriques():                                          # Aucune dépendance : pas de token demandé
     etats = {"running": 0, "exited": 0}                   # Les deux états toujours présents, même à 0
@@ -34,6 +38,9 @@ def metriques():                                          # Aucune dépendance :
         "# HELP adminapi_containers Nombre de conteneurs gérés, par état.",
         "# TYPE adminapi_containers gauge",
         *[f'adminapi_containers{{state="{etat}"}} {n}' for etat, n in sorted(etats.items())],  # Accolades doublées dans la f-string
+        "# HELP adminapi_remediations_total Redémarrages déclenchés par une alerte.",
+        "# TYPE adminapi_remediations_total counter",
+        f"adminapi_remediations_total {remediations}",
     ]
     return "\n".join(lignes) + "\n"                       # Texte final, terminé par un saut de ligne
 
@@ -91,6 +98,7 @@ class Alerte(BaseModel):                                  # Forme de l'alerte en
 @app.post("/webhooks/alerts", status_code=202)            # Route du webhook ; 202 : alerte reçue et prise en charge
 def recevoir_alerte(alerte: Alerte,                       # Corps validé par le modèle
                     secret: None = Depends(exiger_secret_webhook)):  # Secret du webhook exigé ; sinon 401
+    global remediations                                   # On modifie le counter défini au niveau du module
     conteneur = docker_client.lire(alerte.container)      # 404 si le conteneur est inconnu ou non géré : la règle du label s'applique
     if conteneur["state"] == "running":                   # Alerte en double, ou conteneur déjà reparti
         return {"status": "ignoree", "container": conteneur["name"]}  # Idempotence : rien à faire
@@ -100,5 +108,6 @@ def recevoir_alerte(alerte: Alerte,                       # Corps validé par le
         if erreur.status_code != 409:                     # Toute erreur autre que "déjà démarré" remonte au client
             raise                                         # Renvoi de l'erreur (502, 404...)
         return {"status": "ignoree", "container": conteneur["name"]}  # 409 : reparti entre-temps, rien à faire
+    remediations += 1                                     # Redémarrage réellement effectué : on le compte
     netbox_client.changer_statut(conteneur["name"], "active")  # Fiche NetBox remise en active
     return {"status": "remediee", "container": conteneur["name"]}  # Conteneur redémarré
