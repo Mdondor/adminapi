@@ -2,7 +2,7 @@
 
 import os                                                 # Lecture des variables d'environnement
 import secrets                                            # compare_digest : comparaison en temps constant
-from fastapi import Depends, HTTPException                # Depends : dépendance exécutée avant la route ; HTTPException : erreur HTTP
+from fastapi import Depends, Header, HTTPException        # Depends : dépendance ; Header : lire un header ; HTTPException : erreur HTTP
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer  # Lecture du header "Authorization: Bearer ..."
 
 API_TOKEN_ADMIN = os.environ["API_TOKEN_ADMIN"]           # Token admin, sans valeur par défaut : l'API refuse de démarrer sans lui
@@ -32,3 +32,12 @@ def exiger_admin(token=Depends(bearer)) -> str:           # Dépendance des rout
     if role != "admin":                                   # Ensuite autoriser : seul l'admin peut écrire
         raise HTTPException(status_code=403, detail="Action réservée au rôle admin")  # On sait qui parle, il n'a pas le droit
     return role                                           # Rôle renvoyé à la route
+
+
+WEBHOOK_SECRET = os.environ["WEBHOOK_SECRET"]             # Secret partagé avec l'émetteur d'alertes, sans valeur par défaut
+
+
+def exiger_secret_webhook(x_webhook_secret: str | None = Header(default=None)) -> None:  # Lit le header X-Webhook-Secret
+    if x_webhook_secret is None or not secrets.compare_digest(  # Header absent, ou valeur différente du secret attendu
+        x_webhook_secret.encode(), WEBHOOK_SECRET.encode()):     # Comparaison en temps constant, comme pour les tokens
+        raise HTTPException(status_code=401, detail="Secret de webhook absent ou faux")  # 401 : rien n'est redémarré

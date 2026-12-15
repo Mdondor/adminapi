@@ -4,7 +4,7 @@ from typing import Literal                                # Literal : n'accepter
 from fastapi import Depends, FastAPI, HTTPException, Response  # Depends : dépendance ; HTTPException : erreur ; Response : 204
 from pydantic import BaseModel, Field                     # BaseModel : décrire un corps JSON ; Field : ajouter des contraintes
 from app import docker_client, netbox_client              # Modules d'appels à Docker et à NetBox
-from app.securite import exiger_admin, exiger_lecture     # Dépendances d'authentification : lecture ou admin
+from app.securite import exiger_admin, exiger_lecture, exiger_secret_webhook  # Dépendances : lecture, admin, secret du webhook
 
 app = FastAPI(title="adminapi")                           # Création de l'application ; le titre s'affiche dans /docs
 
@@ -66,3 +66,25 @@ def supprimer(id: str, role: str = Depends(exiger_admin)):  # Token admin exigé
     docker_client.supprimer(conteneur["id"])              # Suppression dans Docker, même s'il tourne
     netbox_client.supprimer_vm(conteneur["name"])         # Suppression de la fiche NetBox ; en cas d'échec, 502 signalé
     return Response(status_code=204)                      # Réponse 204, sans aucun corps
+
+
+# --- Corps attendu par POST /webhooks/alerts
+class Alerte(BaseModel):                                  # Forme de l'alerte envoyée par la supervision
+    alert: Literal["container_down"]                      # Liste blanche des types d'alerte connus ; sinon 422
+    container: str = Field(pattern=r"^[a-z][a-z0-9-]{1,30}$")  # Même motif que les noms de conteneurs ; sinon 422
+
+
+@app.post("/webhooks/alerts", status_code=202)            # Route du webhook ; 202 : alerte reçue et prise en charge
+def recevoir_alerte(alerte: Alerte,                       # Corps validé par le modèle
+                    secret: None = Depends(exiger_secret_webhook)):  # Secret du webhook exigé ; sinon 401
+    conteneur = docker_client.lire(alerte.container)      # 404 si le conteneur est inconnu ou non géré : la règle du label s'applique
+    if conteneur["state"] == "running":                   # Alerte en double, ou conteneur déjà reparti
+        return {"status": "ignoree", "container": conteneur["name"]}  # Idempotence : rien à faire
+    try:                                                  # Redémarrage protégé
+        docker_client.demarrer(conteneur["id"])           # Redémarre le conteneur arrêté
+    except HTTPException as erreur:                       # Erreur pendant le redémarrage
+        if erreur.status_code != 409:                     # Toute erreur autre que "déjà démarré" remonte au client
+            raise                                         # Renvoi de l'erreur (502, 404...)
+        return {"status": "ignoree", "container": conteneur["name"]}  # 409 : reparti entre-temps, rien à faire
+    netbox_client.changer_statut(conteneur["name"], "active")  # Fiche NetBox remise en active
+    return {"status": "remediee", "container": conteneur["name"]}  # Conteneur redémarré
